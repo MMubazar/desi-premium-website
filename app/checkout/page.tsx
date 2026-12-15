@@ -1,387 +1,464 @@
 "use client";
 
-import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
-import {
-  ArrowRight, Bike, CircleCheck, CreditCard, FlaskConical, Landmark, Lock, MapPin, Phone, ShieldCheck,
-  ShoppingBag, StickyNote, Store, Ticket, Truck, X,
-} from "lucide-react";
-import { useStore, Order } from "@/lib/store";
-import { KITCHEN, PROMO_CODE, inr } from "@/lib/data";
-import { Totals } from "@/lib/pricing";
+import confetti from "canvas-confetti";
+import { CircleCheck, CreditCard, FileText, MapPin, Phone, ShieldCheck, Store, Truck } from "lucide-react";
+import { useAuth, useCart, useFulfillment, useToast } from "@/lib/oasis/providers";
+import { api } from "@/lib/oasis/api";
+import { createRazorpay, type RazorpayOptions, type RazorpayResponse } from "@/lib/oasis/razorpay";
+import LoadingScreen from "@/components/oasis/LoadingScreen";
+import PaymentInterrupted from "@/components/oasis/PaymentInterrupted";
+import ProtectedRoute from "@/components/oasis/ProtectedRoute";
+import PackingOverlay, { type PackingSuccess } from "@/components/oasis/checkout/PackingOverlay";
 
-type Pending = {
-  orderId: string;
-  amountPaise: number;
-  signature: string;
-  totals: Totals;
-  razorpay: { keyId: string; orderId: string } | null;
+type AddressForm = { street: string; city: string; state: string; postalCode: string; phone: string; instructions: string };
+type OrderInit = {
+  order: { _id: string; orderNumber: string };
+  razorpay: { keyId: string; amount: number; currency?: string; orderId: string };
 };
 
-declare global {
-  interface Window {
-    Razorpay?: new (opts: Record<string, unknown>) => { open: () => void };
+const inputClass =
+  "w-full px-4 py-3 rounded-lg bg-pearl border border-burgundy/25 text-obsidian text-sm font-medium placeholder:text-charcoal/50 focus:outline-none focus:border-crimson transition-colors";
+const labelClass = "block text-xs font-extrabold text-obsidian uppercase tracking-wider mb-1.5";
+
+/** Cart & delivery address are hydrated from localStorage after mount; peek at storage so we don't redirect too early. */
+const storedCartCount = () => {
+  try {
+    const v = JSON.parse(localStorage.getItem("oasis_cart") || "[]");
+    return Array.isArray(v) ? v.length : 0;
+  } catch {
+    return 0;
   }
-}
+};
+const storedAddress = (): Partial<AddressForm> => {
+  try {
+    return JSON.parse(localStorage.getItem("oasis_delivery_address") || "{}") || {};
+  } catch {
+    return {};
+  }
+};
 
-export default function CheckoutPage() {
-  const s = useStore();
+function Checkout() {
+  const { cart, subtotal, tax, deliveryFee, grandTotal, clearCart } = useCart();
+  const { user, isAuthenticated } = useAuth();
+  const { showToast } = useToast();
+  const { mode, setMode, selectedOutlet, deliveryAddress, openFulfillmentModal } = useFulfillment();
   const router = useRouter();
-  const [promoInput, setPromoInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [pending, setPending] = useState<Pending | null>(null);
-
-  useEffect(() => {
-    if (s.promo) setPromoInput(s.promo);
-  }, [s.promo]);
-
-  const t = s.totals;
-  const delivery = s.mode === "delivery";
-
-  const finalize = async (p: Pending, payload: Record<string, string>, method: string) => {
-    const r = await fetch("/api/checkout/verify", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ orderId: p.orderId, amountPaise: p.amountPaise, signature: p.signature, ...payload }),
-    });
-    const v = await r.json();
-    if (!v.ok) throw new Error(v.error || "Payment verification failed");
-    const { lines, ...rest } = p.totals;
-    const order: Order = {
-      id: p.orderId,
-      createdAt: Date.now(),
-      lines,
-      totals: rest,
-      mode: s.mode,
-      address: s.address,
-      paymentId: v.paymentId,
-      method,
-      signature: p.signature.slice(0, 16),
+  const [form, setForm] = useState<AddressForm>(() => {
+    const b = deliveryAddress.street || deliveryAddress.phone ? deliveryAddress : { ...deliveryAddress, ...storedAddress() };
+    return {
+      street: b.street || "",
+      city: b.city || "",
+      state: b.state || "",
+      postalCode: b.postalCode || "",
+      phone: b.phone || "",
+      instructions: b.instructions || "",
     };
-    s.addOrder(order);
-    s.clearCart();
-    if (s.promo) s.setPromo(null);
-    s.toast(`Payment verified · Order ${p.orderId} sent to the 878°F hearth`);
-    router.push(`/orders?placed=${p.orderId}`);
+  });
+  const [isProcessing, setProcessing] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<PackingSuccess | null>(null);
+  const redirectTimer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (redirectTimer.current !== null) window.clearTimeout(redirectTimer.current);
+    },
+    [],
+  );
+  useEffect(() => {
+    if (cart.length === 0 && !success && storedCartCount() === 0) router.replace("/cart");
+  }, [cart.length, success, router]);
+
+  if (cart.length === 0 && !success) return null;
+
+  const onChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    setForm((f) => ({ ...f, [e.target.name]: e.target.value }));
   };
 
-  const submit = async (e: React.FormEvent) => {
+  const fireConfetti = () => {
+    confetti({
+      particleCount: 110,
+      spread: 70,
+      origin: { y: 0.55 },
+      colors: ["#C81D3B", "#D8B26E", "#2E7D46", "#F7F3EE"],
+    });
+  };
+
+  const onPaid = (orderNumber: string) => {
+    const totalPizzas = cart.reduce((n, x) => n + x.quantity, 0);
+    const leadPizzaName = cart[0]?.name || "Artisan Wood-Fired Pizza";
+    setSuccess({ orderNumber, leadPizzaName, totalPizzas, fulfillmentMode: mode });
+    fireConfetti();
+    clearCart();
+    showToast("Payment verified! Packing your Oasis Box now.", "success", 4500);
+    redirectTimer.current = window.setTimeout(() => {
+      router.push(`/orders/${orderNumber}`);
+    }, 2200);
+  };
+
+  const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErr(null);
-    setBusy(true);
+    if (!form.street.trim() || !form.phone.trim() || !form.postalCode.trim()) {
+      showToast("Please fill in your street address, phone number, and postal code.", "warning");
+      return;
+    }
+    if (!isAuthenticated) {
+      showToast("Please sign in or register to complete your order.", "info");
+      router.push("/login?from=/checkout");
+      return;
+    }
+    setProcessing(true);
+    setPaymentError(null);
     try {
-      const r = await fetch("/api/checkout", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cart: s.cart, mode: s.mode, promo: s.promo, address: s.address }),
+      const rawItems = cart.map((x) => ({
+        type: x.type,
+        pizzaId: x.pizzaId,
+        name: x.name,
+        baseId: x.base.id,
+        sauceId: x.sauce.id,
+        cheeseId: x.cheese.id,
+        veggieIds: x.veggies.map((v) => v.id),
+        quantity: x.quantity,
+        unitPrice: x.unitPrice,
+      }));
+      const res = await api.post<Partial<OrderInit>>("/orders", {
+        rawItems,
+        deliveryAddress: form,
+        notes: form.instructions,
+        fulfillmentMode: mode,
       });
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.error || "Could not create order");
-      const p = data as Pending;
-      if (p.razorpay) {
-        await loadRazorpay();
-        const rz = new window.Razorpay!({
-          key: p.razorpay.keyId,
-          order_id: p.razorpay.orderId,
-          amount: p.amountPaise,
-          currency: "INR",
-          name: "Oasis Pizza",
-          description: `Order ${p.orderId}`,
-          prefill: { contact: s.address.phone, name: s.userName },
-          theme: { color: "#d61f45" },
-          handler: (resp: Record<string, string>) => finalize(p, resp, "Razorpay").catch((x) => setErr(x.message)),
-        });
-        rz.open();
-      } else {
-        setPending(p);
-      }
-    } catch (x) {
-      setErr((x as Error).message);
-    } finally {
-      setBusy(false);
+      if (!res.success || !res.order || !res.razorpay) throw new Error(res.message || "Failed to initialize order");
+      const { order, razorpay } = res as OrderInit;
+      const options: RazorpayOptions = {
+        key: razorpay.keyId,
+        amount: razorpay.amount,
+        currency: razorpay.currency || "INR",
+        name: "Oasis Pizza",
+        description: `Order #${order.orderNumber} - Wood-Fired Artisan Pizza`,
+        image: "/oasis-logo.svg",
+        order_id: razorpay.orderId,
+        handler: async (r: RazorpayResponse) => {
+          try {
+            showToast("Verifying payment signature with secure server...", "info");
+            const v = await api.post("/payments/verify", {
+              orderId: order._id,
+              razorpayOrderId: r.razorpay_order_id,
+              razorpayPaymentId: r.razorpay_payment_id,
+              razorpaySignature: r.razorpay_signature,
+            });
+            if (v.success) {
+              setProcessing(false);
+              onPaid(order.orderNumber);
+            } else throw new Error(v.message || "Payment signature verification failed.");
+          } catch (err) {
+            const msg = (err as Error).message;
+            console.error("Payment verification failed:", err);
+            setPaymentError(msg);
+            showToast(msg || "Payment verification failed", "error");
+            setProcessing(false);
+          }
+        },
+        prefill: { name: user?.name, email: user?.email, contact: form.phone },
+        theme: { color: "#C81D3B" },
+        modal: {
+          ondismiss: () => {
+            setProcessing(false);
+            api.post("/payments/failed", { razorpayOrderId: razorpay.orderId, error: "Customer dismissed checkout modal" }).catch(() => {});
+            showToast("Payment window was closed.", "warning");
+          },
+        },
+      };
+      const rzp = await createRazorpay(options);
+      rzp.on("payment.failed", (ev) => {
+        setProcessing(false);
+        setPaymentError(ev.error?.description || "Payment transaction failed.");
+        api.post("/payments/failed", { razorpayOrderId: razorpay.orderId, error: ev.error }).catch(() => {});
+        showToast(ev.error?.description || "Payment failed", "error");
+      });
+      rzp.open();
+    } catch (err) {
+      const msg = (err as Error).message;
+      console.error("Checkout error:", err);
+      setPaymentError(msg || "Failed to initiate checkout.");
+      showToast(msg || "Failed to initiate checkout", "error");
+      setProcessing(false);
     }
   };
 
-  if (s.ready && t.lines.length === 0) {
-    return (
-      <div className="page-light">
-        <div className="wrap checkout-empty">
-          <ShoppingBag size={44} />
-          <h1 className="serif-h">Your box is empty</h1>
-          <p>Add a wood-fired pie or set your own table before checking out.</p>
-          <div className="row-gap">
-            <Link href="/menu" className="btn btn-red">Browse Menu <ArrowRight size={14} /></Link>
-            <Link href="/builder" className="btn btn-outline-dark">Build Custom Pizza</Link>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="page-light">
-      <div className="wrap">
-        <div className="co-head">
+    <div className="bg-pearl text-obsidian pb-24 -mb-20 min-h-[calc(100vh-140px)]">
+      <LoadingScreen
+        isLoading={isProcessing && !success}
+        message="Securing your artisan order..."
+        subMessage="Connecting with Razorpay payment gateway"
+        fullScreen
+      />
+      <PackingOverlay success={success} />
+
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-burgundy/25">
           <div>
-            <h1 className="serif-h">Checkout & Fulfillment</h1>
-            <p>Confirm your destination details and complete your test payment safely via Razorpay.</p>
+            <h1 className="font-serif text-3xl sm:text-4xl font-black text-obsidian">Checkout &amp; Fulfillment</h1>
+            <p className="text-sm text-charcoal/80 mt-1 font-medium">
+              Confirm your destination details and complete your test payment safely via Razorpay.
+            </p>
           </div>
-          <button className="pill pill-black" onClick={() => s.setFulfillmentOpen(true)}>
-            {delivery ? <Truck size={12} /> : <Store size={12} />} Mode: {delivery ? "Doorstep Delivery" : "Takeaway Pickup"}{" "}
-            <span className="red u">Change</span>
+          <button
+            type="button"
+            onClick={openFulfillmentModal}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-obsidian text-pearl border border-champagne/45 hover:border-crimson text-xs font-bold shadow-sm self-start sm:self-auto transition-all"
+          >
+            {mode === "delivery" ? <Truck className="w-3.5 h-3.5 text-crimson" /> : <Store className="w-3.5 h-3.5 text-crimson" />}
+            <span>Mode: {mode === "delivery" ? "Doorstep Delivery" : "Kitchen Takeaway"}</span>
+            <span className="text-champagne underline ml-1">Change</span>
           </button>
         </div>
 
-        <form className="co-grid" onSubmit={submit}>
-          <div className="co-left">
-            <div className="seal">
-              <span className="seal-icon"><ShieldCheck size={18} /></span>
-              <div>
-                <strong>Oasis Pizza Box Quality Seal</strong>
-                <small>Tamper-evident craft box sealed fresh out of the 878°F oven upon payment.</small>
+        {paymentError && (
+          <PaymentInterrupted
+            variant="payment"
+            title="Payment Cancelled or Interrupted"
+            message={paymentError}
+            preservedItemsCount={cart.length}
+            onRetry={() => setPaymentError(null)}
+            onSecondaryAction={() => openFulfillmentModal()}
+            secondaryLabel="Switch Delivery / Takeaway"
+          />
+        )}
+
+        <form onSubmit={onSubmit} className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          <div className="lg:col-span-7 space-y-6">
+            <div className="bg-charred text-cream rounded-xl border border-basil/60 p-5 flex items-center justify-between gap-4 shadow-sm">
+              <div className="flex items-center gap-4">
+                <div className="w-11 h-11 rounded-lg bg-surface-container text-charred flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-title-lg text-basil" aria-hidden="true">
+                    verified
+                  </span>
+                </div>
+                <div>
+                  <p className="font-headline text-title-lg text-cream">Oasis Pizza Box Quality Seal</p>
+                  <p className="font-body text-body-sm text-cream/80">
+                    Tamper-evident craft box sealed fresh out of the 878°F oven upon payment.
+                  </p>
+                </div>
               </div>
-              <span className="chip-green">Ready</span>
+              <span className="px-3 py-1 rounded-full bg-basil text-on-success font-label text-label-sm uppercase shrink-0">Ready</span>
             </div>
 
-            <div className="card co-card">
-              <div className="co-card-head">
-                <h2><MapPin size={16} className="red" /> {delivery ? "Delivery Details" : "Pickup Details"}</h2>
-                <div className="seg seg-black">
-                  <button type="button" className={delivery ? "on" : ""} onClick={() => s.setMode("delivery")}><Bike size={11} /> Delivery</button>
-                  <button type="button" className={!delivery ? "on" : ""} onClick={() => s.setMode("takeaway")}><Store size={11} /> Takeaway</button>
+            <div className="p-6 sm:p-8 rounded-xl bg-surface-container border border-espresso/25 shadow-md space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-espresso/15 pb-3">
+                <h2 className="font-headline text-headline-md text-charred flex items-center gap-2">
+                  <MapPin className="w-5 h-5 text-ember" />
+                  {mode === "takeaway" && selectedOutlet
+                    ? `Pickup & Contact Details (${selectedOutlet.name})`
+                    : mode === "takeaway"
+                      ? "Takeaway Details"
+                      : "Delivery Details"}
+                </h2>
+                <div className="inline-flex rounded-full bg-charred p-1">
+                  <button
+                    type="button"
+                    onClick={() => setMode("delivery")}
+                    className={`px-3.5 py-1 rounded-full font-label text-label-sm transition-colors ${mode === "delivery" ? "bg-ember text-on-primary" : "text-cream hover:text-cheese"}`}
+                  >
+                    Delivery
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode("takeaway")}
+                    className={`px-3.5 py-1 rounded-full font-label text-label-sm transition-colors ${mode === "takeaway" ? "bg-ember text-on-primary" : "text-cream hover:text-cheese"}`}
+                  >
+                    Takeaway
+                  </button>
                 </div>
               </div>
 
-              {delivery ? (
-                <>
-                  <label className="lbl">Street Address & Flat / House No. *</label>
-                  <input className="inp" required placeholder="e.g. 92/206, VOC Nagar, Attur" value={s.address.street} onChange={(e) => s.setAddress({ street: e.target.value })} />
-                  <div className="grid3">
-                    <div>
-                      <label className="lbl">City *</label>
-                      <input className="inp" required placeholder="Attur, Salem" value={s.address.city} onChange={(e) => s.setAddress({ city: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="lbl">State *</label>
-                      <input className="inp" required placeholder="Tamil Nadu" value={s.address.state} onChange={(e) => s.setAddress({ state: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="lbl">Postal Code *</label>
-                      <input className="inp" required placeholder="e.g. 636102" inputMode="numeric" pattern="\d{6}" title="6-digit PIN code" maxLength={6} value={s.address.postal} onChange={(e) => s.setAddress({ postal: e.target.value.replace(/\D/g, "") })} />
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <div className="kitchen-card on">
+              <div className="space-y-4">
+                <div>
+                  <label className={labelClass}>Street Address &amp; Flat / House No. *</label>
+                  <input
+                    type="text"
+                    name="street"
+                    required
+                    value={form.street}
+                    onChange={onChange}
+                    placeholder="e.g. 92/206, VOC Nagar, Attur"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
-                    <strong>{KITCHEN.name} <span className="chip-gold">{KITCHEN.short}</span></strong>
-                    <small>{KITCHEN.address}</small>
-                    <small>Ready for pickup in ~18 minutes after payment</small>
+                    <label className={labelClass}>City *</label>
+                    <input type="text" name="city" required value={form.city} onChange={onChange} placeholder="Attur, Salem" className={inputClass} />
                   </div>
-                  <span className="radio on" />
+                  <div>
+                    <label className={labelClass}>State *</label>
+                    <input type="text" name="state" required value={form.state} onChange={onChange} placeholder="Tamil Nadu" className={inputClass} />
+                  </div>
+                  <div>
+                    <label className={labelClass}>Postal Code *</label>
+                    <input
+                      type="text"
+                      name="postalCode"
+                      required
+                      value={form.postalCode}
+                      onChange={onChange}
+                      placeholder="e.g. 636102"
+                      className={inputClass}
+                    />
+                  </div>
                 </div>
-              )}
-              <label className="lbl"><Phone size={11} className="red" /> Contact Phone Number *</label>
-              <input className="inp" required placeholder="e.g. 8867488455" inputMode="tel" pattern="\+?\d[\d\s]{9,13}" title="10-digit phone number" value={s.address.phone} onChange={(e) => s.setAddress({ phone: e.target.value })} />
-              <label className="lbl"><StickyNote size={11} className="red" /> Preparation or Delivery Notes (Optional)</label>
-              <textarea className="inp" rows={3} placeholder="e.g. Extra oregano, ring doorbell, call on arrival" value={s.address.notes} onChange={(e) => s.setAddress({ notes: e.target.value })} />
+                <div>
+                  <label className={`${labelClass} flex items-center gap-1.5`}>
+                    <Phone className="w-3.5 h-3.5 text-crimson" />
+                    <span>Contact Phone Number *</span>
+                  </label>
+                  <input
+                    type="tel"
+                    name="phone"
+                    required
+                    value={form.phone}
+                    onChange={onChange}
+                    placeholder="e.g. 8667468455"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className={`${labelClass} flex items-center gap-1.5`}>
+                    <FileText className="w-3.5 h-3.5 text-burgundy" />
+                    <span>Preparation or Delivery Notes (Optional)</span>
+                  </label>
+                  <textarea
+                    name="instructions"
+                    rows={2}
+                    value={form.instructions}
+                    onChange={onChange}
+                    placeholder="e.g. Extra oregano, ring doorbell, call on arrival"
+                    className="w-full px-4 py-2.5 rounded-lg bg-pearl border border-burgundy/25 text-obsidian text-sm font-medium placeholder:text-charcoal/50 focus:outline-none focus:border-crimson transition-colors"
+                  />
+                </div>
+              </div>
             </div>
 
-            <div className="test-env">
-              <strong><FlaskConical size={14} /> Razorpay Test Mode Environment</strong>
-              <p>
-                This checkout runs in <b>Razorpay Test Mode</b>. No real payment instruments are charged; you may use Razorpay test
-                credentials inside the popup to verify signature validation and inventory updates.
+            <div className="p-5 sm:p-6 rounded-xl bg-obsidian border border-burgundy/50 text-xs text-pearl space-y-2 shadow-warm-md">
+              <div className="flex items-center gap-2 font-bold text-sm text-champagne">
+                <ShieldCheck className="w-4 h-4 text-basil" />
+                <span>Razorpay Test Mode Environment</span>
+              </div>
+              <p className="leading-relaxed text-alabaster/90">
+                This checkout runs in <strong className="text-champagne">Razorpay Test Mode</strong>. No real payment instruments are
+                charged; you may use Razorpay test credentials inside the popup to verify signature validation and inventory updates.
               </p>
             </div>
           </div>
 
-          <aside className="card co-summary">
-            <div className="cs-head">
-              <h2 className="serif-h sm">Order Summary</h2>
-              {t.freeDelivery && delivery && <span className="chip-green">Free Delivery Unlocked</span>}
-            </div>
-            <div className="cs-mode">
-              <span>{delivery ? <Truck size={12} /> : <Store size={12} />} {delivery ? "Doorstep Delivery" : "Takeaway Pickup"}</span>
-              <span>{t.itemCount} items</span>
-            </div>
-            <div className="cs-items">
-              {t.lines.map((l) => (
-                <div key={l.key} className="cs-item">
-                  <div className="cs-row">
-                    <span className="tag-burgundy">{l.tag}</span>
-                    <strong>{l.qty}× {l.title}</strong>
-                    <span>{inr(l.total)}</span>
+          <div className="lg:col-span-5 lg:sticky lg:top-28 space-y-6">
+            <div className="p-6 sm:p-7 rounded-xl bg-alabaster border border-burgundy/25 shadow-hearth-card space-y-5">
+              <div className="flex items-center justify-between gap-2 border-b border-burgundy/15 pb-3">
+                <h2 className="font-serif text-xl font-black text-obsidian">Order Summary</h2>
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-basil text-pearl text-[10px] font-black uppercase">
+                  {deliveryFee === 0 ? "Free Delivery Unlocked" : "Server Verified"}
+                </span>
+              </div>
+              <div className="p-3 rounded-lg bg-pearl border border-burgundy/20 flex items-center justify-between text-xs">
+                <span className="inline-flex items-center gap-2 font-bold text-obsidian">
+                  {mode === "delivery" ? <Truck className="w-4 h-4 text-crimson" /> : <Store className="w-4 h-4 text-crimson" />}
+                  {mode === "delivery" ? "Doorstep Delivery" : "Kitchen Takeaway"}
+                </span>
+                <span className="text-[11px] font-semibold text-burgundy">{cart.reduce((n, x) => n + x.quantity, 0)} items</span>
+              </div>
+              <div className="max-h-64 overflow-y-auto pr-1 space-y-3 divide-y divide-burgundy/15">
+                {cart.map((item) => (
+                  <div key={item.cartItemId} className="pt-3 first:pt-0 space-y-1 text-xs">
+                    <div className="flex justify-between items-start gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider ${item.type === "custom" ? "bg-obsidian text-champagne" : "bg-burgundy text-pearl"}`}
+                          >
+                            {item.type === "custom" ? "Custom Pie" : "Signature"}
+                          </span>
+                          <span className="font-bold text-obsidian">
+                            {item.quantity}x {item.name}
+                          </span>
+                        </div>
+                      </div>
+                      <span className="font-serif font-black text-sm text-obsidian shrink-0 tabular-nums">
+                        ₹{(item.unitPrice * item.quantity).toFixed(2)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-charcoal/80 leading-snug">
+                      {item.base.name} • {item.sauce.name} • {item.cheese.name}
+                    </p>
+                    {item.veggies.length > 0 && (
+                      <p className="text-[11px] text-charcoal/90 font-medium">Toppings: {item.veggies.map((v) => v.name).join(", ")}</p>
+                    )}
                   </div>
-                  <small>{l.detail}</small>
-                  <small className="muted">Toppings: {l.toppings}</small>
+                ))}
+              </div>
+              <div className="space-y-2 pt-4 border-t border-burgundy/15 text-xs text-charcoal/85">
+                <div className="flex justify-between">
+                  <span>Subtotal</span>
+                  <span className="text-obsidian font-bold tabular-nums">₹{subtotal.toFixed(2)}</span>
                 </div>
-              ))}
+                <div className="flex justify-between">
+                  <span>GST (5%)</span>
+                  <span className="text-obsidian font-bold tabular-nums">₹{tax.toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Delivery Fee</span>
+                  {deliveryFee === 0 ? (
+                    <span className="text-basil font-extrabold uppercase text-[11px]">FREE</span>
+                  ) : (
+                    <span className="text-obsidian font-bold tabular-nums">₹{deliveryFee.toFixed(2)}</span>
+                  )}
+                </div>
+                <div className="flex justify-between items-baseline pt-3 border-t border-burgundy/20 text-sm font-bold text-obsidian">
+                  <span className="font-serif text-base font-black">Server-Verified Total</span>
+                  <span className="font-serif text-2xl font-black text-crimson tabular-nums">₹{grandTotal.toFixed(2)}</span>
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={isProcessing || !!success}
+                className="w-full py-4 px-5 rounded-full bg-crimson hover:bg-burgundy disabled:opacity-50 text-pearl font-extrabold text-sm sm:text-base flex items-center justify-center gap-2 shadow-crimson-glow hover:scale-[1.02] active:scale-95 transition-all"
+              >
+                {isProcessing ? (
+                  <>
+                    <div className="w-5 h-5 border-2 border-pearl border-t-transparent rounded-full animate-spin" />
+                    <span>Processing Razorpay Payment...</span>
+                  </>
+                ) : (
+                  <>
+                    <CreditCard className="w-5 h-5 text-pearl" />
+                    <span>Pay ₹{grandTotal.toFixed(2)} via Razorpay (Test)</span>
+                  </>
+                )}
+              </button>
+              <div className="flex items-center justify-center gap-4 text-[11px] text-charcoal/80 pt-2 border-t border-burgundy/15">
+                <span className="flex items-center gap-1 font-bold text-basil">
+                  <CircleCheck className="w-3.5 h-3.5" />
+                  Atomic Inventory
+                </span>
+                <span className="flex items-center gap-1 font-bold text-basil">
+                  <CircleCheck className="w-3.5 h-3.5" />
+                  HMAC SHA-256 Verified
+                </span>
+              </div>
             </div>
-            <div className="promo-row">
-              <Ticket size={13} />
-              <input placeholder="Promo code" value={promoInput} onChange={(e) => setPromoInput(e.target.value.toUpperCase())} />
-              {s.promo ? (
-                <button type="button" onClick={() => { s.setPromo(null); setPromoInput(""); }}><X size={12} /> Remove</button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (promoInput === PROMO_CODE) { s.setPromo(PROMO_CODE); s.toast("OASIS20 applied — 20% off!"); }
-                    else s.toast("Invalid promo code. Try OASIS20");
-                  }}
-                >Apply</button>
-              )}
-            </div>
-            <div className="sum-row"><span>Subtotal</span><span>{inr(t.subtotal)}</span></div>
-            {t.discount > 0 && <div className="sum-row green"><span>OASIS20 (−20%)</span><span>−{inr(t.discount)}</span></div>}
-            <div className="sum-row"><span>GST (5%)</span><span>{inr(t.gst)}</span></div>
-            <div className="sum-row"><span>Delivery Fee</span><span className={t.delivery === 0 ? "green" : ""}>{t.delivery === 0 ? "FREE" : inr(t.delivery)}</span></div>
-            <div className="cs-total">
-              <span>Server-Verified Total</span>
-              <strong>{inr(t.total)}</strong>
-            </div>
-            {err && <p className="form-err">{err}</p>}
-            <button className="btn btn-red btn-block lg" type="submit" disabled={busy || !s.ready}>
-              <CreditCard size={15} /> {busy ? "Verifying total on server…" : `Pay ${inr(t.total)} via Razorpay (Test)`}
-            </button>
-            <div className="cs-badges">
-              <span><CircleCheck size={11} /> Atomic Inventory</span>
-              <span><Lock size={11} /> HMAC-SHA-256 Verified</span>
-            </div>
-          </aside>
+          </div>
         </form>
       </div>
-
-      {pending && (
-        <TestGateway
-          pending={pending}
-          phone={s.address.phone}
-          onClose={() => setPending(null)}
-          onPaid={async (paymentId, method) => {
-            await finalize(pending, { testPaymentId: paymentId }, method);
-            setPending(null);
-          }}
-        />
-      )}
     </div>
   );
 }
 
-function loadRazorpay() {
-  return new Promise<void>((resolve, reject) => {
-    if (window.Razorpay) return resolve();
-    const sc = document.createElement("script");
-    sc.src = "https://checkout.razorpay.com/v1/checkout.js";
-    sc.onload = () => resolve();
-    sc.onerror = () => reject(new Error("Could not load Razorpay"));
-    document.body.appendChild(sc);
-  });
-}
-
-/* Built-in Razorpay-style test gateway used when no Razorpay keys are configured. */
-function TestGateway({
-  pending, phone, onClose, onPaid,
-}: {
-  pending: Pending;
-  phone: string;
-  onClose: () => void;
-  onPaid: (paymentId: string, method: string) => Promise<void>;
-}) {
-  const [method, setMethod] = useState<"upi" | "card" | "netbanking">("upi");
-  const [state, setState] = useState<"idle" | "processing" | "success" | "failed">("idle");
-  const [upi, setUpi] = useState("success@razorpay");
-  const [card, setCard] = useState("4111 1111 1111 1111");
-  const [bank, setBank] = useState("HDFC");
-  const [msg, setMsg] = useState("");
-
-  const pay = async (fail = false) => {
-    setState("processing");
-    await new Promise((r) => setTimeout(r, 1600));
-    if (fail || (method === "upi" && upi.startsWith("failure"))) {
-      setState("failed");
-      setMsg("Payment declined by bank (test). No amount was charged.");
-      return;
-    }
-    setState("success");
-    await new Promise((r) => setTimeout(r, 900));
-    try {
-      const id = "pay_test_" + Math.random().toString(36).slice(2, 12);
-      await onPaid(id, method === "upi" ? "UPI" : method === "card" ? "Card" : `NetBanking · ${bank}`);
-    } catch (e) {
-      setState("failed");
-      setMsg((e as Error).message);
-    }
-  };
-
+export default function CheckoutPage() {
   return (
-    <div className="modal-wrap" role="dialog" aria-label="Razorpay Test Checkout">
-      <div className="backdrop" onClick={() => state !== "processing" && onClose()} />
-      <div className="rzp">
-        <div className="rzp-head">
-          <div>
-            <span className="rzp-test">TEST MODE</span>
-            <strong>Oasis Pizza</strong>
-            <small>{pending.orderId}</small>
-          </div>
-          <div className="rzp-amt">{inr(pending.amountPaise / 100)}</div>
-          <button className="icon-btn light" onClick={onClose} disabled={state === "processing"} aria-label="Close"><X size={15} /></button>
-        </div>
-        {state === "idle" || state === "failed" ? (
-          <div className="rzp-body">
-            <small className="muted">Paying as {phone || "guest"}</small>
-            <div className="rzp-methods">
-              <button className={method === "upi" ? "on" : ""} onClick={() => setMethod("upi")}>UPI</button>
-              <button className={method === "card" ? "on" : ""} onClick={() => setMethod("card")}><CreditCard size={12} /> Card</button>
-              <button className={method === "netbanking" ? "on" : ""} onClick={() => setMethod("netbanking")}><Landmark size={12} /> NetBanking</button>
-            </div>
-            {method === "upi" && (
-              <>
-                <label className="lbl">UPI ID</label>
-                <input className="inp" value={upi} onChange={(e) => setUpi(e.target.value)} />
-                <small className="muted">Use success@razorpay or failure@razorpay</small>
-              </>
-            )}
-            {method === "card" && (
-              <>
-                <label className="lbl">Card Number</label>
-                <input className="inp" value={card} onChange={(e) => setCard(e.target.value)} />
-                <div className="grid2">
-                  <input className="inp" defaultValue="12/30" aria-label="Expiry" />
-                  <input className="inp" defaultValue="123" aria-label="CVV" />
-                </div>
-              </>
-            )}
-            {method === "netbanking" && (
-              <div className="rzp-banks">
-                {["HDFC", "ICICI", "SBI", "Axis"].map((b) => (
-                  <button key={b} className={bank === b ? "on" : ""} onClick={() => setBank(b)}>{b}</button>
-                ))}
-              </div>
-            )}
-            {state === "failed" && <p className="form-err">{msg}</p>}
-            <button className="btn btn-blue btn-block" onClick={() => pay(false)}>Pay {inr(pending.amountPaise / 100)}</button>
-            <button className="link-muted" onClick={() => pay(true)}>Simulate failed payment</button>
-          </div>
-        ) : (
-          <div className="rzp-status">
-            {state === "processing" ? (
-              <>
-                <span className="spinner" />
-                <p>Processing payment securely…</p>
-              </>
-            ) : (
-              <>
-                <CircleCheck size={48} className="green" />
-                <p>Payment successful! Verifying signature…</p>
-              </>
-            )}
-          </div>
-        )}
-        <div className="rzp-foot"><ShieldCheck size={11} /> Secured by Razorpay · Test credentials only</div>
-      </div>
-    </div>
+    <ProtectedRoute>
+      <Checkout />
+    </ProtectedRoute>
   );
 }
